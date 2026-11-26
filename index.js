@@ -66,6 +66,7 @@ const USER_AGENT = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, l
 
 const STICKER_SIZE = 512
 const STICKER_MAX_SECONDS = 15
+const STICKER_MAX_INPUT_SECONDS = 50
 const STICKER_MAX_BYTES = 1024 * 1024
 const STICKER_MAX_INPUT_BYTES = 20 * 1024 * 1024
 const TIKTOK_API_URL = 'https://api.ikyyxd.my.id/download/tiktokv3?url='
@@ -252,7 +253,6 @@ if (!isMainThread) {
 } else {
   const { Client, ProtocolLogger, areJidsSameUser, isGroupAdmin, serialize } = await import('velowa')
 
-  // ---------- Configuração inicial (pergunta o número e cria o .env) ----------
   const ENV_FILE = path.resolve('.env')
 
   function saveEnv(key, value) {
@@ -306,7 +306,6 @@ if (!isMainThread) {
 
   await firstSetup()
 
-  // Se NUMERO_BOT estiver no .env (ex: 5511999999999), conecta por código de pareamento em vez de QR.
   const PAIR_NUMBER = (process.env.NUMERO_BOT || '').replace(/\D/g, '')
 
   const client = new Client({
@@ -1509,7 +1508,7 @@ if (!isMainThread) {
     })
   }
 
-  async function makeSticker({ buffer, video, mime, trim = false }) {
+  async function makeSticker({ buffer, video, mime }) {
     if (!hasFfmpeg()) throw new UserError('O ffmpeg não está instalado. No Termux: pkg install ffmpeg')
 
     fs.mkdirSync(MEDIA_DIR, { recursive: true })
@@ -1524,34 +1523,54 @@ if (!isMainThread) {
       let duration = 0
       if (video) {
         duration = mediaDuration(path.resolve(input))
-        if (!trim && duration > STICKER_MAX_SECONDS + 0.5) {
-          throw new UserError(`O vídeo tem ${Math.round(duration)}s e o limite é de ${STICKER_MAX_SECONDS}s.`)
+        if (duration > STICKER_MAX_INPUT_SECONDS + 0.5) {
+          throw new UserError(`O vídeo tem ${Math.round(duration)}s e o limite é de ${STICKER_MAX_INPUT_SECONDS}s.`)
         }
       }
 
       const size = STICKER_SIZE
       const fit = `scale=${size}:${size}:flags=lanczos,setsar=1,format=rgba`
-      const qualities = video ? [55, 40, 28, 18] : [80, 60, 40]
+      let attempts
+      if (video) {
+        const base = Math.min(STICKER_MAX_SECONDS, duration || STICKER_MAX_SECONDS)
+        const durations = [...new Set([base, 10, 7, 5, 3].map((d) => Math.min(d, base)))].sort((a, b) => b - a)
+        const steps = [[15, 55], [15, 40], [12, 30], [12, 20], [10, 14], [8, 9], [8, 5], [6, 2]]
+        attempts = durations.flatMap((dur) => steps.map(([fps, q]) => ({ dur, fps, q })))
+      } else {
+        attempts = [80, 60, 40, 25, 10, 3].map((q) => ({ q }))
+      }
 
       let sticker = null
-      for (const q of qualities) {
+      let usedSeconds = duration
+      let best = Infinity
+      let tries = 0
+      let skipDur = null
+      for (const { dur, fps, q } of attempts) {
+        if (video && dur === skipDur) continue
+        tries++
         const args = video
-          ? ['-i', input, '-t', String(STICKER_MAX_SECONDS), '-vf', `fps=15,${fit}`, '-an', '-c:v', 'libwebp', '-loop', '0', '-q:v', String(q), '-compression_level', '6', output]
+          ? ['-i', input, '-t', String(dur), '-vf', `fps=${fps},${fit}`, '-an', '-c:v', 'libwebp', '-loop', '0', '-q:v', String(q), '-compression_level', '6', output]
           : ['-i', input, '-vf', fit, '-frames:v', '1', '-c:v', 'libwebp', '-q:v', String(q), output]
         await runStickerFfmpeg(args)
         const out = fs.readFileSync(output)
+        best = Math.min(best, out.length)
+        if (video && out.length > STICKER_MAX_BYTES * 6) skipDur = dur
         if (out.length <= STICKER_MAX_BYTES) {
           sticker = out
+          usedSeconds = dur || duration
+          console.log(`Figurinha pronta: ${Math.round(out.length / 1024)} KB (tentativa ${tries}, ${fps ?? '-'}fps, q${q}, ${dur ?? '-'}s)`)
           break
         }
       }
-      if (!sticker) throw new UserError('Não consegui deixar a figurinha leve o bastante. Tente um vídeo menor ou mais curto.')
+      if (!sticker) {
+        console.warn(`Figurinha não coube em ${STICKER_MAX_BYTES} bytes (menor tentativa: ${best}).`)
+        throw new UserError('Não consegui deixar a figurinha leve o bastante. Tente um vídeo menor ou mais curto.')
+      }
 
-      // Se o vídeo tiver trilha de áudio, extrai em Opus mono (formato de nota de voz).
       let audio = null
       let seconds = 0
       if (video && hasAudioStream(path.resolve(input))) {
-        const cap = Math.min(STICKER_AUDIO_MAX_SECONDS, duration || STICKER_AUDIO_MAX_SECONDS)
+        const cap = Math.min(STICKER_AUDIO_MAX_SECONDS, usedSeconds || STICKER_AUDIO_MAX_SECONDS)
         try {
           await runStickerFfmpeg([
             '-i', input, '-vn', '-t', String(cap),
@@ -1577,7 +1596,6 @@ if (!isMainThread) {
     }
   }
 
-  // ---------- /sticker com link do TikTok ----------
   const TIKTOK_RE = /https?:\/\/(?:[a-z0-9-]+\.)*tiktok\.com\/\S+/i
 
   async function fetchTiktokVideo(link) {
@@ -1618,15 +1636,14 @@ if (!isMainThread) {
         return
       }
       await say(m, '🖼️ Criando a figurinha…')
-      // vídeos longos do TikTok são cortados nos primeiros segundos em vez de dar erro
-      const made = await makeSticker({ buffer, video: true, mime: 'video/mp4', trim: true })
+      const made = await makeSticker({ buffer, video: true, mime: 'video/mp4' })
       await sendStickerResult(m, made)
       return
     }
 
     const src = await getStickerSource(m)
     if (!src) {
-      await say(m, `Responda uma foto, vídeo ou gif com ${PREFIX}sticker, ou envie a mídia com ${PREFIX}sticker na legenda, ou use ${PREFIX}sticker link-do-tiktok. (vídeo e gif até ${STICKER_MAX_SECONDS}s)`)
+      await say(m, `Responda uma foto, vídeo ou gif com ${PREFIX}sticker, ou envie a mídia com ${PREFIX}sticker na legenda, ou use ${PREFIX}sticker link-do-tiktok. (vídeos de até ${STICKER_MAX_INPUT_SECONDS}s; a figurinha usa os primeiros ${STICKER_MAX_SECONDS}s)`)
       return
     }
     if (src.buffer.length > STICKER_MAX_INPUT_BYTES) {
@@ -1738,7 +1755,7 @@ Comando: *${PREFIX}mock <texto>*
 Transforma o texto em tom sarcástico.
 
 Comando: *${PREFIX}sticker*
-Cria uma figurinha de foto, vídeo ou gif (até ${STICKER_MAX_SECONDS}s). Se o vídeo tiver áudio, a figurinha sai com som (até ${STICKER_AUDIO_MAX_SECONDS}s). Responda a mídia, envie com o comando ou use *${PREFIX}sticker <link do TikTok>* para baixar o vídeo e criar a figurinha (com som).
+Cria uma figurinha de foto, vídeo ou gif (vídeos de até ${STICKER_MAX_INPUT_SECONDS}s, cortados nos primeiros ${STICKER_MAX_SECONDS}s). Se o vídeo tiver áudio, a figurinha sai com som (até ${STICKER_AUDIO_MAX_SECONDS}s). Responda a mídia, envie com o comando ou use *${PREFIX}sticker <link do TikTok>* para baixar o vídeo e criar a figurinha (com som).
 
 Comando: *${PREFIX}remover @membro*
 Remove um membro do grupo. Só admins. Marque o membro, responda a mensagem dele ou digite o número.
@@ -1905,7 +1922,12 @@ Menciona todos os membros do grupo de forma invisível, mostrando só o texto. S
     } catch (err) {
       console.error('Erro ao tratar mensagem:', err)
       if (m) {
-        const msg = err instanceof UserError ? err.message : `Não consegui executar o comando: ${err?.message ?? err}`
+        const reason = String(err?.message ?? err)
+        const msg = err instanceof UserError
+          ? err.message
+          : /too many identical messages/i.test(reason)
+            ? 'Muitos comandos estão sendo enviados rápido demais. Aguarde um instante e envie novamente.'
+            : `Não consegui executar o comando: ${reason}`
         await say(m, msg).catch(() => {})
       }
     }
