@@ -311,7 +311,7 @@ if (!isMainThread) {
   const client = new Client({
     authDir: 'auth',
     logger: new ProtocolLogger({ enabled: false }),
-    antiban: true,
+    antiban: false,
     ...(PAIR_NUMBER ? { pairWithPhoneNumber: PAIR_NUMBER } : {}),
   })
 
